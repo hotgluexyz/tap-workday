@@ -85,6 +85,7 @@ class WorkdayStream(Stream):
                 f"{{{WD}}}version": self.config["api_version"],
             },
         )
+        self.add_request_criteria(request)
         response_filter = ET.SubElement(request, f"{{{WD}}}Response_Filter")
         for key, value in {
             "As_Of_Effective_Date": as_of[:10],
@@ -98,6 +99,9 @@ class WorkdayStream(Stream):
             for key, value in self.response_group.items():
                 ET.SubElement(group, f"{{{WD}}}{key}").text = value
         return ET.tostring(envelope, encoding="utf-8", xml_declaration=True)
+
+    def add_request_criteria(self, request):
+        """Add a Request_Criteria element; streams that filter override this."""
 
     def parse_records(self, response):
         for element in response.findall(f"wd:Response_Data/wd:{self.record_element}", NS):
@@ -176,6 +180,8 @@ class WorkdayStream(Stream):
                     raise RuntimeError(f"{self.operation}: missing SOAP response element")
                 total_pages = text(response, "Response_Results/Total_Pages")
                 current_page = text(response, "Response_Results/Page")
+                if total_pages == "0":
+                    break  # Some operations omit Page when nothing matches.
                 if total_pages is None or current_page is None or int(current_page) != page:
                     raise RuntimeError(
                         f"{self.operation}: missing or inconsistent pagination metadata"

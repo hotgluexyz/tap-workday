@@ -7,6 +7,8 @@ from tap_workday.streams import (
     CostCentersStream,
     LedgerAccountsStream,
     SpendCategoriesStream,
+    SupplierInvoicesStream,
+    SupplierPaymentsStream,
     SuppliersStream,
 )
 
@@ -45,6 +47,19 @@ class TapWorkday(Tap):
                 "default": 100,
             },
             "request_timeout": {"type": "integer", "minimum": 1, "default": 120},
+            "company_ids": {
+                "type": "array",
+                "items": {"type": "string", "minLength": 1},
+                "description": "Company_Reference_IDs that supplier_invoices and supplier_payments are limited to",
+            },
+            "start_date": {
+                "type": "string",
+                "description": "First invoice/payment date for supplier_invoices and supplier_payments",
+            },
+            "end_date": {
+                "type": "string",
+                "description": "Last invoice/payment date for supplier_invoices and supplier_payments",
+            },
         },
     }
 
@@ -57,6 +72,8 @@ class TapWorkday(Tap):
                 SpendCategoriesStream,
                 LedgerAccountsStream,
                 SuppliersStream,
+                SupplierInvoicesStream,
+                SupplierPaymentsStream,
             )
         ]
 
