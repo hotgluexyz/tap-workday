@@ -7,6 +7,8 @@ from tap_workday.streams import (
     CostCentersStream,
     LedgerAccountsStream,
     SpendCategoriesStream,
+    SupplierInvoicesStream,
+    SupplierPaymentsStream,
     SuppliersStream,
 )
 
@@ -57,6 +59,8 @@ class TapWorkday(Tap):
                 SpendCategoriesStream,
                 LedgerAccountsStream,
                 SuppliersStream,
+                SupplierInvoicesStream,
+                SupplierPaymentsStream,
             )
         ]
 

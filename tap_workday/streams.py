@@ -127,3 +127,120 @@ class LedgerAccountsStream(WorkdayStream):
                     "retired": boolean(text(account, "Retired")),
                     "raw_xml": ET.tostring(account, encoding="unicode"),
                 }
+
+
+def number(value):
+    """Convert XML decimals without conflating zero and missing."""
+    return None if value is None else float(value)
+
+
+class SupplierInvoicesStream(WorkdayStream):
+    """One row per supplier invoice line."""
+
+    name = "supplier_invoices"
+    service = "Resource_Management"
+    operation = "Get_Supplier_Invoices"
+    response_group = {"Include_Reference": "true"}
+    primary_keys = ["invoice_wid", "line_number"]
+    schema = {
+        "type": "object",
+        "required": ["invoice_wid", "line_number"],
+        "properties": {
+            **{
+                field: {"type": ["string", "null"]}
+                for field in (
+                    "supplier_invoice_id",
+                    "supplier_id",
+                    "supplier_wid",
+                    "spend_category_id",
+                    "raw_xml",
+                )
+            },
+            "invoice_wid": {"type": "string"},
+            "line_number": {"type": "integer"},
+            "amount": {"type": ["number", "null"]},
+        },
+    }
+
+    def parse_records(self, response):
+        for invoice in response.findall("wd:Response_Data/wd:Supplier_Invoice", NS):
+            wid = reference_ids(invoice, "Supplier_Invoice_Reference").get("WID")
+            data = invoice.find("wd:Supplier_Invoice_Data", NS)
+            if not wid or data is None:
+                raise ValueError("supplier_invoices: missing invoice WID or Supplier_Invoice_Data")
+            supplier = reference_ids(data, "Supplier_Reference")
+            lines = data.findall("wd:Invoice_Line_Replacement_Data", NS)
+            for index, line in enumerate(lines, 1):
+                yield {
+                    "invoice_wid": wid,
+                    "line_number": index,
+                    "supplier_invoice_id": text(data, "Supplier_Invoice_ID"),
+                    "supplier_id": supplier.get("Supplier_ID"),
+                    "supplier_wid": supplier.get("WID"),
+                    "spend_category_id": reference_ids(line, "Spend_Category_Reference").get(
+                        "Spend_Category_ID"
+                    ),
+                    "amount": number(text(line, "Extended_Amount")),
+                    "raw_xml": ET.tostring(line, encoding="unicode"),
+                }
+
+
+class SupplierPaymentsStream(WorkdayStream):
+    """One row per invoice a supplier payment settled.
+
+    Get_Payments also returns payroll and expense payments to workers; those are skipped.
+    """
+
+    name = "supplier_payments"
+    service = "Settlement_Services"
+    operation = "Get_Payments"
+    response_group = {
+        "Include_Reference": "true",
+        "Include_Payment_Group_Data": "true",
+        "Include_Originating_Bank_Data": "false",
+        "Include_Payroll_Remittance_Data": "false",
+    }
+    primary_keys = ["payment_wid", "line_number"]
+    schema = {
+        "type": "object",
+        "required": ["payment_wid", "line_number"],
+        "properties": {
+            **{
+                field: {"type": ["string", "null"]}
+                for field in (
+                    "payment_date",
+                    "payment_status",
+                    "supplier_id",
+                    "supplier_wid",
+                    "document_id",
+                    "raw_xml",
+                )
+            },
+            "payment_wid": {"type": "string"},
+            "line_number": {"type": "integer"},
+            "amount_paid": {"type": ["number", "null"]},
+        },
+    }
+
+    def parse_records(self, response):
+        for payment in response.findall("wd:Response_Data/wd:Payment", NS):
+            wid = reference_ids(payment, "Payment_Reference").get("WID")
+            data = payment.find("wd:Payment_Data", NS)
+            if not wid or data is None:
+                raise ValueError("supplier_payments: missing payment WID or Payment_Data")
+            payee = reference_ids(data, "Receiving_Party_Reference")
+            if not payee.get("Supplier_ID"):
+                continue
+            documents = data.findall("wd:Remittance_Data/wd:Document_Remittance_Data", NS)
+            for index, document in enumerate(documents, 1):
+                yield {
+                    "payment_wid": wid,
+                    "line_number": index,
+                    "payment_date": text(data, "Payment_Group_Data/Payment_Date"),
+                    "payment_status": text(data, "Payment_Status"),
+                    "supplier_id": payee["Supplier_ID"],
+                    "supplier_wid": payee.get("WID"),
+                    "document_id": text(document, "Document_ID"),
+                    "amount_paid": number(text(document, "Amount_Paid")),
+                    "raw_xml": ET.tostring(document, encoding="unicode"),
+                }
