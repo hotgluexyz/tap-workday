@@ -1,11 +1,15 @@
 """SOAP contract tests with synthetic data; no tenant credentials or fixtures."""
 
+import base64
 import json
+import time
+from urllib.parse import parse_qs
 from xml.etree import ElementTree as ET
 
 import jsonschema
 import pytest
 import responses
+from click.testing import CliRunner
 
 from tap_workday.tap import TapWorkday
 
@@ -178,3 +182,139 @@ def test_discovery_is_offline_and_full_table():
         assert not stream.get("replication_key")
         assert all(key in stream["schema"]["properties"] for key in stream["key_properties"])
     assert CONFIG["password"] not in json.dumps(catalog)
+
+
+def _synthetic_jwt(exp: int) -> str:
+    header = base64.urlsafe_b64encode(b'{"alg":"RS512","typ":"at+JWT"}').rstrip(b"=").decode()
+    payload = base64.urlsafe_b64encode(json.dumps({"exp": exp}).encode()).rstrip(b"=").decode()
+    return f"{header}.{payload}.sig"
+
+
+@responses.activate
+def test_cli_access_token_refreshes_expired_jwt_and_persists_config(tmp_path, caplog):
+    now = int(time.time())
+    fresh_exp = now + 14400
+    fresh_token = _synthetic_jwt(fresh_exp)
+    config_path = tmp_path / "config.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "auth_host": "https://login.workday.com",
+                "host": "https://services.workday.com",
+                "tenant": "demo_tenant",
+                "client_id": "cid-123",
+                "client_secret": "csec-secret-xyz",
+                "refresh_token": "rt-initial-secret",
+                "access_token": _synthetic_jwt(now - 60),
+                "expires_in": None,
+                "start_date": "2005-01-01T00:00:00Z",
+                "redirect_uri": "https://client-api.hotglue.xyz/oauth/callback",
+                "api_type": "BULK",
+                "select_fields_by_default": True,
+            }
+        )
+    )
+    responses.post(
+        "https://services.workday.com/ccx/oauth2/demo_tenant/token",
+        json={
+            "access_token": fresh_token,
+            "token_type": "Bearer",
+            "refresh_token": "rt-rotated-secret",
+        },
+    )
+
+    result = CliRunner().invoke(TapWorkday.cli, ["--access-token", "--config", str(config_path)])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {"access_token": fresh_token}
+
+    persisted = json.loads(config_path.read_text())
+    assert persisted["access_token"] == fresh_token
+    assert persisted["refresh_token"] == "rt-rotated-secret"
+    assert persisted["expires_in"] == fresh_exp
+    assert persisted["host"] == "https://services.workday.com"
+    assert persisted["tenant"] == "demo_tenant"
+
+    assert len(responses.calls) == 1
+    sent_form = parse_qs(responses.calls[0].request.body)
+    assert sent_form == {
+        "grant_type": ["refresh_token"],
+        "client_id": ["cid-123"],
+        "client_secret": ["csec-secret-xyz"],
+        "refresh_token": ["rt-initial-secret"],
+    }
+    for secret in ("csec-secret-xyz", "rt-initial-secret", "rt-rotated-secret"):
+        assert secret not in caplog.text
+
+
+@responses.activate
+def test_cli_access_token_reuses_fresh_jwt_and_backfills_expires_in(tmp_path):
+    fresh_exp = int(time.time()) + 7200
+    fresh_token = _synthetic_jwt(fresh_exp)
+    config_path = tmp_path / "config.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "host": "https://services.workday.com",
+                "tenant": "demo_tenant",
+                "client_id": "cid-123",
+                "client_secret": "csec-secret-xyz",
+                "refresh_token": "rt-secret",
+                "access_token": fresh_token,
+                "expires_in": None,
+            }
+        )
+    )
+
+    result = CliRunner().invoke(TapWorkday.cli, ["--access-token", "--config", str(config_path)])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {"access_token": fresh_token}
+    assert len(responses.calls) == 0
+    assert json.loads(config_path.read_text())["expires_in"] == fresh_exp
+
+
+@responses.activate
+def test_cli_access_token_reports_oauth_failure_without_secret_leak(tmp_path):
+    config_path = tmp_path / "config.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "host": "https://services.workday.com",
+                "tenant": "demo_tenant",
+                "client_id": "cid-123",
+                "client_secret": "csec-secret-xyz",
+                "refresh_token": "rt-secret-value",
+                "access_token": None,
+            }
+        )
+    )
+    responses.post(
+        "https://services.workday.com/ccx/oauth2/demo_tenant/token",
+        status=400,
+        json={
+            "error": "invalid_grant",
+            "error_description": "Token rt-secret-value was revoked",
+        },
+    )
+
+    result = CliRunner().invoke(TapWorkday.cli, ["--access-token", "--config", str(config_path)])
+    payload = json.loads(result.stdout)
+    assert "invalid_grant" in payload["error"]
+    assert "rt-secret-value" not in result.stdout
+    assert "csec-secret-xyz" not in result.stdout
+
+
+def test_config_requires_isu_or_oauth_and_soap_sync_requires_isu():
+    with pytest.raises(Exception):
+        TapWorkday(config={"host": "https://example.workday.com", "tenant": "demo"})
+
+    oauth_tap = TapWorkday(
+        config={
+            "host": "https://example.workday.com",
+            "tenant": "demo",
+            "client_id": "cid",
+            "client_secret": "csec",
+            "refresh_token": "rt",
+        }
+    )
+    with pytest.raises(ValueError, match="username and password"):
+        list(oauth_tap.streams["companies"].get_records(None))

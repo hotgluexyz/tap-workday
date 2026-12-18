@@ -33,6 +33,21 @@ def boolean(value):
     return None if value is None else value in ("1", "true")
 
 
+def parse_https_origin(host: str) -> str:
+    trimmed = host.rstrip("/")
+    parsed = urlsplit(trimmed)
+    if (
+        parsed.scheme != "https"
+        or not parsed.netloc
+        or parsed.path
+        or parsed.query
+        or parsed.fragment
+        or parsed.username
+    ):
+        raise ValueError("host must be an HTTPS origin, without a path or credentials")
+    return trimmed
+
+
 class WorkdayStream(Stream):
     """Full-table SOAP stream with a stable snapshot across numbered pages."""
 
@@ -120,17 +135,9 @@ class WorkdayStream(Stream):
     boolean_fields = ()
 
     def get_records(self, context):
-        host = self.config["host"].rstrip("/")
-        parsed = urlsplit(host)
-        if (
-            parsed.scheme != "https"
-            or not parsed.netloc
-            or parsed.path
-            or parsed.query
-            or parsed.fragment
-            or parsed.username
-        ):
-            raise ValueError("host must be an HTTPS origin, without a path or credentials")
+        if not self.config.get("username") or not self.config.get("password"):
+            raise ValueError("username and password are required for SOAP sync")
+        host = parse_https_origin(self.config["host"])
         url = f"{host}/ccx/service/{quote(self.config['tenant'], safe='')}/{self.service}/{quote(self.config['api_version'], safe='')}"
         as_of = datetime.now(timezone.utc).isoformat()
         retry = Retry(

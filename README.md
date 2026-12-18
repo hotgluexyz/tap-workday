@@ -47,10 +47,12 @@ Store credentials in a git-ignored `.secrets/config.json` (never commit it):
 }
 ```
 
-`host`, `tenant`, `username`, and `password` are required. `host` must be an HTTPS
-origin, not the complete service URL. The remaining values shown are defaults;
-`page_size` accepts 1–999. URLs are built as
-`{host}/ccx/service/{tenant}/{service}/{api_version}`.
+`host`, `tenant`, `username`, and `password` are required for SOAP sync. `host`
+must be an HTTPS origin, not the complete service URL. The remaining values shown
+are defaults; `page_size` accepts 1–999. URLs are built as
+`{host}/ccx/service/{tenant}/{service}/{api_version}`. For Hotglue OAuth
+`--access-token` refresh, `host`, `tenant`, `client_id`, `client_secret`, and
+`refresh_token` are accepted instead (`{host}/ccx/oauth2/{tenant}/token`).
 
 The integration user needs Get access to the security domains securing each
 selected operation. Activate pending security policy changes in Workday after
