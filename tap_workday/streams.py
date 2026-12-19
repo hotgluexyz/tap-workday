@@ -2,7 +2,7 @@
 
 from xml.etree import ElementTree as ET
 
-from tap_workday.client import NS, WorkdayStream, boolean, reference_ids, text
+from tap_workday.client import NS, WD, WorkdayStream, boolean, reference_ids, text
 
 
 class CompaniesStream(WorkdayStream):
@@ -126,4 +126,171 @@ class LedgerAccountsStream(WorkdayStream):
                     ),
                     "retired": boolean(text(account, "Retired")),
                     "raw_xml": ET.tostring(account, encoding="unicode"),
+                }
+
+
+def number(value):
+    """Convert XML decimals without conflating zero and missing."""
+    return None if value is None else float(value)
+
+
+def add_company_and_dates(criteria, config, stream, after, before):
+    """Limit a transaction request to the configured companies and date range."""
+    missing = [key for key in ("company_ids", "start_date", "end_date") if not config.get(key)]
+    if missing:
+        raise ValueError(f"{stream}: config is missing {', '.join(missing)}")
+    for company_id in config["company_ids"]:
+        reference = ET.SubElement(criteria, f"{{{WD}}}Company_Reference")
+        ET.SubElement(
+            reference, f"{{{WD}}}ID", {f"{{{WD}}}type": "Company_Reference_ID"}
+        ).text = company_id
+    ET.SubElement(criteria, f"{{{WD}}}{after}").text = config["start_date"][:10]
+    ET.SubElement(criteria, f"{{{WD}}}{before}").text = config["end_date"][:10]
+
+
+class SupplierInvoicesStream(WorkdayStream):
+    """One row per supplier invoice line."""
+
+    name = "supplier_invoices"
+    service = "Resource_Management"
+    operation = "Get_Supplier_Invoices"
+    response_group = {"Include_Reference": "true"}
+    primary_keys = ["invoice_wid", "line_number"]
+    schema = {
+        "type": "object",
+        "required": ["invoice_wid", "line_number"],
+        "properties": {
+            **{
+                field: {"type": ["string", "null"]}
+                for field in (
+                    "supplier_invoice_id",
+                    "company_id",
+                    "company_wid",
+                    "supplier_id",
+                    "supplier_wid",
+                    "contingent_worker_id",
+                    "spend_category_id",
+                    "raw_xml",
+                )
+            },
+            "invoice_wid": {"type": "string"},
+            "line_number": {"type": "integer"},
+            "amount": {"type": ["number", "null"]},
+        },
+    }
+
+    def add_request_criteria(self, request):
+        criteria = ET.SubElement(request, f"{{{WD}}}Request_Criteria")
+        add_company_and_dates(
+            criteria,
+            self.config,
+            self.name,
+            "Invoice_Date_On_or_After",
+            "Invoice_Date_On_or_Before",
+        )
+
+    def parse_records(self, response):
+        for invoice in response.findall("wd:Response_Data/wd:Supplier_Invoice", NS):
+            wid = reference_ids(invoice, "Supplier_Invoice_Reference").get("WID")
+            data = invoice.find("wd:Supplier_Invoice_Data", NS)
+            if not wid or data is None:
+                raise ValueError("supplier_invoices: missing invoice WID or Supplier_Invoice_Data")
+            company = reference_ids(data, "Company_Reference")
+            supplier = reference_ids(data, "Supplier_Reference")
+            lines = data.findall("wd:Invoice_Line_Replacement_Data", NS)
+            for index, line in enumerate(lines, 1):
+                yield {
+                    "invoice_wid": wid,
+                    "line_number": index,
+                    "supplier_invoice_id": text(data, "Supplier_Invoice_ID"),
+                    "company_id": company.get("Company_Reference_ID"),
+                    "company_wid": company.get("WID"),
+                    "supplier_id": supplier.get("Supplier_ID"),
+                    "supplier_wid": supplier.get("WID"),
+                    "contingent_worker_id": reference_ids(data, "Contingent_Worker_Reference").get(
+                        "Contingent_Worker_ID"
+                    ),
+                    "spend_category_id": reference_ids(line, "Spend_Category_Reference").get(
+                        "Spend_Category_ID"
+                    ),
+                    "amount": number(text(line, "Extended_Amount")),
+                    "raw_xml": ET.tostring(line, encoding="unicode"),
+                }
+
+
+class SupplierPaymentsStream(WorkdayStream):
+    """One row per invoice a supplier or contingent-worker payment settled.
+
+    Get_Payments also returns payroll and expense payments to employees; those are skipped.
+    """
+
+    name = "supplier_payments"
+    service = "Settlement_Services"
+    operation = "Get_Payments"
+    response_group = {
+        "Include_Reference": "true",
+        "Include_Payment_Group_Data": "true",
+        "Include_Originating_Bank_Data": "false",
+        "Include_Payroll_Remittance_Data": "false",
+    }
+    primary_keys = ["payment_wid", "line_number"]
+    schema = {
+        "type": "object",
+        "required": ["payment_wid", "line_number"],
+        "properties": {
+            **{
+                field: {"type": ["string", "null"]}
+                for field in (
+                    "payment_date",
+                    "payment_status",
+                    "company_id",
+                    "company_wid",
+                    "supplier_id",
+                    "supplier_wid",
+                    "contingent_worker_id",
+                    "document_id",
+                    "raw_xml",
+                )
+            },
+            "payment_wid": {"type": "string"},
+            "line_number": {"type": "integer"},
+            "amount_paid": {"type": ["number", "null"]},
+        },
+    }
+
+    def add_request_criteria(self, request):
+        criteria = ET.SubElement(request, f"{{{WD}}}Request_Criteria")
+        add_company_and_dates(
+            ET.SubElement(criteria, f"{{{WD}}}General_Payment_Criteria"),
+            self.config,
+            self.name,
+            "Payment_Date_on_Date_Or_After",
+            "Payment_Date_on_Date_Or_Before",
+        )
+
+    def parse_records(self, response):
+        for payment in response.findall("wd:Response_Data/wd:Payment", NS):
+            wid = reference_ids(payment, "Payment_Reference").get("WID")
+            data = payment.find("wd:Payment_Data", NS)
+            if not wid or data is None:
+                raise ValueError("supplier_payments: missing payment WID or Payment_Data")
+            payee = reference_ids(data, "Receiving_Party_Reference")
+            if not (payee.get("Supplier_ID") or payee.get("Contingent_Worker_ID")):
+                continue
+            company = reference_ids(data, "Company_Reference")
+            documents = data.findall("wd:Remittance_Data/wd:Document_Remittance_Data", NS)
+            for index, document in enumerate(documents, 1):
+                yield {
+                    "payment_wid": wid,
+                    "line_number": index,
+                    "payment_date": text(data, "Payment_Group_Data/Payment_Date"),
+                    "payment_status": text(data, "Payment_Status"),
+                    "company_id": company.get("Company_Reference_ID"),
+                    "company_wid": company.get("WID"),
+                    "supplier_id": payee.get("Supplier_ID"),
+                    "supplier_wid": payee.get("WID") if payee.get("Supplier_ID") else None,
+                    "contingent_worker_id": payee.get("Contingent_Worker_ID"),
+                    "document_id": text(document, "Document_ID"),
+                    "amount_paid": number(text(document, "Amount_Paid")),
+                    "raw_xml": ET.tostring(document, encoding="unicode"),
                 }
